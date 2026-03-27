@@ -5,10 +5,10 @@ from typing import List, Tuple
 
 import streamlit as st
 from langchain_chroma import Chroma
+from langchain_community.chat_message_histories import ChatMessageHistory
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 
 # -----------------------------
 # Page config
@@ -80,16 +80,6 @@ st.markdown(
             margin-bottom: 0.5rem;
         }
 
-        .sample-question {
-            background: rgba(255,255,255,0.04);
-            padding: 0.55rem 0.8rem;
-            border-radius: 12px;
-            margin-bottom: 0.45rem;
-            border: 1px solid rgba(255,255,255,0.06);
-            color: #e5e7eb;
-            font-size: 0.92rem;
-        }
-
         section[data-testid="stSidebar"] {
             background: rgba(255,255,255,0.04);
             border-right: 1px solid rgba(255,255,255,0.06);
@@ -112,14 +102,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
 # -----------------------------
 # Config
 # -----------------------------
 CHROMA_DIR = "chroma_db"
 EMBED_MODEL = "mxbai-embed-large:latest"
 CHAT_MODEL = "qwen2.5:1.5b"
-
 
 # -----------------------------
 # Session state
@@ -139,6 +127,11 @@ if "doc_count" not in st.session_state:
 if "chunk_count" not in st.session_state:
     st.session_state.chunk_count = 0
 
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = ChatMessageHistory()
+
+if "sample_question" not in st.session_state:
+    st.session_state.sample_question = None
 
 # -----------------------------
 # Helper functions
@@ -149,24 +142,15 @@ def clear_vector_db() -> None:
 
 
 def save_uploaded_files(uploaded_files) -> List[Tuple[str, str]]:
-    """
-    Save uploaded files temporarily.
-    Returns list of tuples: (temp_path, original_file_name)
-    """
     saved_files = []
-
     for uploaded_file in uploaded_files:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
             tmp_file.write(uploaded_file.read())
             saved_files.append((tmp_file.name, uploaded_file.name))
-
     return saved_files
 
 
 def load_documents(saved_files: List[Tuple[str, str]]):
-    """
-    Load PDF documents and attach original filename metadata.
-    """
     documents = []
 
     for pdf_path, original_name in saved_files:
@@ -191,7 +175,6 @@ def split_documents(documents):
 
 def build_vector_store(chunks):
     embeddings = OllamaEmbeddings(model=EMBED_MODEL)
-
     vector_store = Chroma.from_documents(
         documents=chunks,
         embedding=embeddings,
@@ -219,8 +202,8 @@ def format_sources(docs) -> str:
     for doc in docs:
         file_name = doc.metadata.get("source_file", "Unknown file")
         page = doc.metadata.get("page", "N/A")
-
         key = (file_name, page)
+
         if key not in seen:
             seen.add(key)
             lines.append(f"- **{file_name}** — Page {page}")
@@ -234,14 +217,21 @@ def answer_question(question: str, vector_store):
 
     context = "\n\n".join(doc.page_content for doc in docs)
 
+    history_messages = st.session_state.chat_history.messages
+    history_text = "\n".join([msg.content for msg in history_messages])
+
     prompt = f"""
 You are an AI assistant that answers questions ONLY using the uploaded PDF context.
 
 Rules:
 1. Answer only from the provided context.
-2. If the answer is not present, say: "I couldn't find that in the uploaded documents."
-3. Keep the answer clear, structured, and easy to understand.
-4. If useful, summarize in bullet points.
+2. Use conversation history only to understand follow-up questions.
+3. If the answer is not present, say: "I couldn't find that in the uploaded documents."
+4. Keep the answer clear, structured, and easy to understand.
+5. If useful, summarize in bullet points.
+
+Conversation History:
+{history_text}
 
 Context:
 {context}
@@ -253,11 +243,15 @@ Question:
     llm = get_llm()
     response = llm.invoke(prompt)
 
+    st.session_state.chat_history.add_user_message(question)
+    st.session_state.chat_history.add_ai_message(response.content)
+
     return response.content, docs
 
 
 def reset_chat():
     st.session_state.messages = []
+    st.session_state.chat_history = ChatMessageHistory()
 
 
 def reset_all():
@@ -267,6 +261,7 @@ def reset_all():
     st.session_state.processed_files = []
     st.session_state.doc_count = 0
     st.session_state.chunk_count = 0
+    st.session_state.chat_history = ChatMessageHistory()
 
 
 # -----------------------------
@@ -318,6 +313,7 @@ with st.sidebar:
                     st.session_state.processed_files = [file.name for file in uploaded_files]
                     st.session_state.doc_count = len(documents)
                     st.session_state.chunk_count = len(chunks)
+                    st.session_state.chat_history = ChatMessageHistory()
 
                 st.success("Documents processed successfully.")
             except Exception as e:
@@ -342,17 +338,14 @@ with st.sidebar:
     ]
 
     for item in sample_questions:
-        st.markdown(
-            f"<div class='sample-question'>{item}</div>",
-            unsafe_allow_html=True,
-        )
+        if st.button(item, use_container_width=True):
+            st.session_state.sample_question = item
 
     st.markdown("---")
     st.markdown(
         "<div class='small-note'>Built with Streamlit, LangChain, Ollama, and Chroma.</div>",
         unsafe_allow_html=True,
     )
-
 
 # -----------------------------
 # Main header
@@ -404,16 +397,12 @@ with metric_col3:
         unsafe_allow_html=True,
     )
 
-st.markdown("")
+if not st.session_state.db_ready:
+    st.info("📂 Upload and process PDFs to start chatting with your documents.")
 
-
-# -----------------------------
-# Show processed files
-# -----------------------------
 if st.session_state.processed_files:
     st.markdown("### 📚 Active Documents")
     st.write(", ".join(st.session_state.processed_files))
-
 
 # -----------------------------
 # Chat history
@@ -428,11 +417,14 @@ for message in st.session_state.messages:
                 unsafe_allow_html=True,
             )
 
-
 # -----------------------------
 # Chat input
 # -----------------------------
 question = st.chat_input("Ask a question about your PDF documents...")
+
+if st.session_state.sample_question:
+    question = st.session_state.sample_question
+    st.session_state.sample_question = None
 
 if question:
     st.session_state.messages.append({"role": "user", "content": question})
@@ -447,7 +439,7 @@ if question:
             st.warning(response)
         else:
             try:
-                with st.spinner("Thinking..."):
+                with st.spinner("🤖 AI is analyzing your documents..."):
                     vector_store = load_vector_store()
                     response, docs = answer_question(question, vector_store)
                     sources_text = format_sources(docs)
@@ -469,3 +461,13 @@ if question:
             "sources": sources_text,
         }
     )
+
+st.markdown(
+    """
+    <hr style="margin-top:30px;">
+    <p style="text-align:center; color:#94a3b8;">
+    Built by Thakshi • AI PDF Chat Assistant • 2026
+    </p>
+    """,
+    unsafe_allow_html=True,
+)
